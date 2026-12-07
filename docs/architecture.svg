@@ -1,0 +1,69 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="388" viewBox="0 0 760 388" role="img" aria-labelledby="title description">
+  <title id="title">Model loading and inference in React Native</title>
+  <desc id="description">The React Native app passes a bundled model asset, file URL or HTTPS URL to the Nitro factory. The native loader reads the bytes or reuses a live interpreter for that URL and delegate. For each run, input TypedArray views are copied into tensors. The interpreter runs on CPU or an optional platform delegate and copies results into fresh output TypedArrays.</desc>
+  <defs>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif }
+      .lane { font-size: 17px; font-weight: 650; fill: #28394b }
+      .heading { font-size: 21px; font-weight: 650; fill: #122c40 }
+      .detail { font-size: 16px; fill: #3e5263 }
+      .idx { font-size: 12px; font-weight: 700; letter-spacing: .7px; fill: #ffffff }
+      .wire { fill: none; stroke: #526b79; stroke-width: 2.2; stroke-linejoin: round; stroke-linecap: round }
+    </style>
+  </defs>
+  <rect x="1" y="1" width="758" height="386" rx="18" fill="#fafcfd" stroke="#d0dce2"/>
+  <g aria-hidden="true">
+    <rect x="24" y="24" width="30" height="26" rx="6" fill="#e0eef9"/>
+    <path d="m36 32-5 5 5 5m6-10 5 5-5 5" fill="none" stroke="#28628a" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <rect x="418" y="24" width="30" height="26" rx="6" fill="#d8efe7"/>
+    <g stroke="#1f6652" fill="none" stroke-width="1.6" stroke-linecap="round">
+      <rect x="427" y="31" width="12" height="12" rx="2"/>
+      <path d="M430 28v3m6-3v3m-6 12v3m6-3v3m-12-12h3m-3 6h3m12-6h3m-3 6h3"/>
+    </g>
+  </g>
+  <text x="65" y="43" class="lane">React Native app</text>
+  <text x="459" y="43" class="lane">Native module</text>
+
+  <g fill="#edf5fb" stroke="#c4dbe9">
+    <rect x="24" y="66" width="318" height="92" rx="10"/>
+    <rect x="24" y="172" width="318" height="92" rx="10"/>
+    <rect x="24" y="278" width="318" height="92" rx="10"/>
+  </g>
+  <g fill="#ebf6f0" stroke="#bcdace">
+    <rect x="418" y="66" width="318" height="92" rx="10"/>
+    <rect x="418" y="172" width="318" height="92" rx="10"/>
+    <rect x="418" y="278" width="318" height="92" rx="10"/>
+  </g>
+  <g aria-hidden="true">
+    <path class="wire" d="M353 112h52l-6-5m6 5-6 5M353 218h52l-6-5m6 5-6 5M407 324h-52l6-5m-6 5 6 5"/>
+  </g>
+
+  <g>
+    <rect x="40" y="82" width="27" height="22" rx="5" fill="#2a668d"/>
+    <text x="53.5" y="97" text-anchor="middle" class="idx">01</text>
+    <text x="77" y="100" class="heading">Load the model</text>
+    <text x="40" y="126" class="detail">Pass a bundled asset, a file URL</text>
+    <text x="40" y="146" class="detail">or an HTTPS URL.</text>
+    <text x="434" y="100" class="heading">Open an interpreter</text>
+    <text x="434" y="126" class="detail">Read the model or reuse a live one</text>
+    <text x="434" y="146" class="detail">for the same URL and delegate.</text>
+
+    <rect x="40" y="188" width="27" height="22" rx="5" fill="#2a668d"/>
+    <text x="53.5" y="203" text-anchor="middle" class="idx">02</text>
+    <text x="77" y="206" class="heading">Pass the inputs</text>
+    <text x="40" y="232" class="detail">Supply one TypedArray per input</text>
+    <text x="40" y="252" class="detail">tensor to runSync() or run().</text>
+    <text x="434" y="206" class="heading">Run inference</text>
+    <text x="434" y="232" class="detail">Copy each view into its tensor.</text>
+    <text x="434" y="252" class="detail">Use CPU or a platform delegate.</text>
+
+    <rect x="40" y="294" width="27" height="22" rx="5" fill="#2a668d"/>
+    <text x="53.5" y="309" text-anchor="middle" class="idx">03</text>
+    <text x="77" y="312" class="heading">Read the results</text>
+    <text x="40" y="338" class="detail">Keep the output TypedArrays across</text>
+    <text x="40" y="358" class="detail">subsequent inference calls.</text>
+    <text x="434" y="312" class="heading">Copy the outputs</text>
+    <text x="434" y="338" class="detail">Create a fresh TypedArray for each</text>
+    <text x="434" y="358" class="detail">output in the calling runtime.</text>
+  </g>
+</svg>

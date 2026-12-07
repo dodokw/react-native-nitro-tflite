@@ -23,7 +23,7 @@
     "ios/**/*.mm",
     "ios/**/*.cpp",
     "ios/**/*.swift",
-    "app.plugin.js",
+    "docs/architecture.svg",
     "nitro.json",
     "*.podspec",
     "README.md",
