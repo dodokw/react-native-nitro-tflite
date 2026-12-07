@@ -3,137 +3,144 @@
 //  react-native-nitro-tflite
 //
 //  Registers the TfliteModelFactory HybridObject in the Nitro HybridObjectRegistry.
-//  Sets up the platform-specific URL fetcher for iOS (with progress reporting).
 //
 
 #import <Foundation/Foundation.h>
 #import <NitroModules/HybridObjectRegistry.hpp>
 #import "HybridTfliteModelFactory.hpp"
 
-// ── ProgressDelegate ──────────────────────────────────────────────────────────
-// NSURLSessionDataDelegate that streams the response body while reporting
-// download progress via the C++ ProgressCallback.
-// -----------------------------------------------------------------
+#include <cstdlib>
+#include <cstring>
+#include <stdexcept>
+
+static constexpr NSUInteger kMaxDownloadBytes = 512 * 1024 * 1024;
+static constexpr int64_t kDownloadTimeoutSeconds = 300;
+
+static Buffer copyModelData(NSData* contents) {
+  if (contents.length == 0) {
+    throw std::runtime_error("TFLite: Empty or unreadable model data.");
+  }
+  void* data = std::malloc(contents.length);
+  if (!data) throw std::bad_alloc();
+  std::memcpy(data, contents.bytes, contents.length);
+  return Buffer{.data = data, .size = contents.length};
+}
+
+// NSURLSession delivers these callbacks in order on its serial delegate queue.
 @interface _TfliteProgressDelegate : NSObject <NSURLSessionDataDelegate>
 @property (nonatomic, assign) long long expectedLength;
-@property (nonatomic, assign) long long receivedLength;
-@property (nonatomic, copy)   void (^progressHandler)(double);
-@property (nonatomic, copy)   void (^completionHandler)(NSData * _Nullable, NSError * _Nullable);
+@property (nonatomic, copy) void (^progressHandler)(double);
 @property (nonatomic, strong) NSMutableData* buffer;
+@property (nonatomic, copy) NSString* failure;
+@property (nonatomic, strong) dispatch_semaphore_t finished;
 @end
 
 @implementation _TfliteProgressDelegate
-- (instancetype)initWithProgress:(void(^)(double))progressHandler
-                      completion:(void(^)(NSData*, NSError*))completionHandler {
+- (instancetype)init {
   if ((self = [super init])) {
-    _progressHandler = [progressHandler copy];
-    _completionHandler = [completionHandler copy];
     _buffer = [NSMutableData data];
     _expectedLength = NSURLResponseUnknownLength;
+    _finished = dispatch_semaphore_create(0);
   }
   return self;
 }
-- (void)URLSession:(NSURLSession *)session
-          dataTask:(NSURLSessionDataTask *)dataTask
-didReceiveResponse:(NSURLResponse *)response
+
+- (void)URLSession:(NSURLSession*)session
+          dataTask:(NSURLSessionDataTask*)dataTask
+didReceiveResponse:(NSURLResponse*)response
  completionHandler:(void (^)(NSURLSessionResponseDisposition))completionHandler {
   _expectedLength = response.expectedContentLength;
-  completionHandler(NSURLSessionResponseAllow);
-}
-- (void)URLSession:(NSURLSession *)session
-          dataTask:(NSURLSessionDataTask *)dataTask
-    didReceiveData:(NSData *)data {
-  [_buffer appendData:data];
-  _receivedLength += (long long)data.length;
-  if (_progressHandler && _expectedLength > 0) {
-    double progress = (double)_receivedLength / (double)_expectedLength;
-    _progressHandler(MIN(progress, 1.0));
-  } else if (_progressHandler) {
-    // Unknown content-length: report indeterminate progress.
-    _progressHandler(-1.0);
-  }
-}
-- (void)URLSession:(NSURLSession *)session
-              task:(NSURLSessionTask *)task
-didCompleteWithError:(NSError *)error {
-  if (error) {
-    _completionHandler(nil, error);
+  if (![response isKindOfClass:[NSHTTPURLResponse class]]) {
+    _failure = @"TFLite: Invalid HTTP response.";
   } else {
-    _completionHandler([_buffer copy], nil);
+    NSInteger status = ((NSHTTPURLResponse*)response).statusCode;
+    if (status < 200 || status >= 300) {
+      _failure = [NSString stringWithFormat:@"TFLite: HTTP %ld", (long)status];
+    } else if (_expectedLength > (long long)kMaxDownloadBytes) {
+      _failure = @"TFLite: Download exceeds 512 MiB.";
+    }
   }
+  completionHandler(_failure ? NSURLSessionResponseCancel : NSURLSessionResponseAllow);
+}
+
+- (void)URLSession:(NSURLSession*)session
+          dataTask:(NSURLSessionDataTask*)dataTask
+    didReceiveData:(NSData*)data {
+  if (_failure) return;
+  if (data.length > kMaxDownloadBytes - _buffer.length) {
+    _failure = @"TFLite: Download exceeds 512 MiB.";
+    [dataTask cancel];
+    return;
+  }
+  [_buffer appendData:data];
+  // The factory reports 1.0 once, after the entire response is available.
+  @synchronized(self) {
+    if (_progressHandler && _expectedLength > (long long)_buffer.length) {
+      _progressHandler((double)_buffer.length / (double)_expectedLength);
+    } else if (_progressHandler && _expectedLength < 0 && _buffer.length == data.length) {
+      _progressHandler(-1.0);
+    }
+  }
+}
+
+- (void)URLSession:(NSURLSession*)session
+              task:(NSURLSessionTask*)task
+didCompleteWithError:(NSError*)error {
+  if (error && !_failure) {
+    // NSError descriptions can contain the signed URL.
+    _failure = [NSString stringWithFormat:@"TFLite: Download failed (%ld).", (long)error.code];
+  }
+  dispatch_semaphore_signal(_finished);
 }
 @end
 
-// ── NitroTfliteInstaller ──────────────────────────────────────────────────────
+static Buffer fetchModel(std::string url, ProgressCallback onProgress) {
+  @autoreleasepool {
+    NSString* urlString = [NSString stringWithUTF8String:url.c_str()];
+    NSURL* nsURL = urlString ? [NSURL URLWithString:urlString] : nil;
+    if (nsURL.isFileURL) {
+      return copyModelData([NSData dataWithContentsOfURL:nsURL]);
+    }
+    NSString* scheme = nsURL.scheme.lowercaseString;
+    if (!nsURL.host.length || !([scheme isEqualToString:@"http"] || [scheme isEqualToString:@"https"])) {
+      throw std::runtime_error("TFLite: Invalid model URL.");
+    }
+
+    _TfliteProgressDelegate* delegate = [[_TfliteProgressDelegate alloc] init];
+    if (onProgress) {
+      delegate.progressHandler = ^(double progress) { onProgress(progress); };
+    }
+    NSURLSessionConfiguration* config = [NSURLSessionConfiguration defaultSessionConfiguration];
+    config.timeoutIntervalForResource = kDownloadTimeoutSeconds;
+    NSURLSession* session = [NSURLSession sessionWithConfiguration:config delegate:delegate delegateQueue:nil];
+    [[session dataTaskWithURL:nsURL] resume];
+    // Allow time for NSURLSession to deliver its own timeout error.
+    dispatch_time_t deadline = dispatch_time(DISPATCH_TIME_NOW, (kDownloadTimeoutSeconds + 5) * NSEC_PER_SEC);
+    long timedOut = dispatch_semaphore_wait(delegate.finished, deadline);
+    [session invalidateAndCancel];
+    @synchronized(delegate) {
+      delegate.progressHandler = nil;
+    }
+    if (timedOut) {
+      throw std::runtime_error("TFLite: Model download timed out.");
+    }
+    if (delegate.failure) {
+      throw std::runtime_error(delegate.failure.UTF8String);
+    }
+    return copyModelData(delegate.buffer);
+  }
+}
+
 @interface NitroTfliteInstaller : NSObject
 @end
 
 @implementation NitroTfliteInstaller
-
 + (void)load {
   margelo::nitro::HybridObjectRegistry::registerHybridObjectConstructor(
-    "TfliteModelFactory",
-    []() -> std::shared_ptr<margelo::nitro::HybridObject> {
-      auto factory = HybridTfliteModelFactory::getOrCreate();
-
-      factory->setFetchURLFunc([](std::string url, ProgressCallback onProgress) -> Buffer {
-        NSString* urlString = [NSString stringWithUTF8String:url.c_str()];
-        NSURL* nsURL = [NSURL URLWithString:urlString];
-
-        // ── Local file:// path — read directly, no progress needed ─────────
-        if ([nsURL.scheme isEqualToString:@"file"]) {
-          NSData* contents = [NSData dataWithContentsOfURL:nsURL];
-          if (contents == nil) {
-            throw std::runtime_error("Failed to read file: " + url);
-          }
-          if (onProgress) onProgress(1.0);
-          void* data = malloc(contents.length);
-          memcpy(data, contents.bytes, contents.length);
-          return Buffer{.data = data, .size = contents.length};
-        }
-
-        // ── HTTP(S) — stream with progress tracking ────────────────────────
-        __block NSData* resultData = nil;
-        __block NSError* resultError = nil;
-        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-
-        void (^progressHandler)(double) = nil;
-        if (onProgress) {
-          progressHandler = ^(double p){ onProgress(p); };
-        }
-
-        _TfliteProgressDelegate* delegate =
-            [[_TfliteProgressDelegate alloc]
-                initWithProgress:progressHandler
-                      completion:^(NSData* data, NSError* err) {
-                        resultData = data;
-                        resultError = err;
-                        dispatch_semaphore_signal(sem);
-                      }];
-
-        NSURLSession* session = [NSURLSession sessionWithConfiguration:
-            [NSURLSessionConfiguration defaultSessionConfiguration]
-            delegate:delegate delegateQueue:nil];
-
-        [[session dataTaskWithURL:nsURL] resume];
-        dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
-        [session invalidateAndCancel];
-
-        if (resultError != nil || resultData == nil) {
-          std::string msg = resultError
-              ? std::string(resultError.localizedDescription.UTF8String)
-              : "No data received from URL";
-          throw std::runtime_error("Failed to fetch model from " + url + ": " + msg);
-        }
-
-        void* data = malloc(resultData.length);
-        memcpy(data, resultData.bytes, resultData.length);
-        return Buffer{.data = data, .size = resultData.length};
+      "TfliteModelFactory", []() -> std::shared_ptr<margelo::nitro::HybridObject> {
+        auto factory = HybridTfliteModelFactory::getOrCreate();
+        factory->setFetchURLFunc(fetchModel);
+        return factory;
       });
-
-      return factory;
-    }
-  );
 }
-
 @end

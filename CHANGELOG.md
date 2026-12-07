@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.1.2] — Unreleased
+
+### Fixed
+
+- Validate TypedArray type, view bounds, tensor byte count, and copy status in release builds. Each inference returns independent output buffers.
+- Release native resources on failed loads and after the last live handle. Disposing one handle leaves other cached handles usable.
+- Reject overlapping interpreter access and invalid reshape dimensions. Keep Android GPU creation, inference, resize, and teardown on one worker.
+- Report Android download progress and a single completion event on both platforms. Reject unsuccessful responses, sanitize model URLs, and limit remote transfers to 512 MiB and five minutes.
+- Ignore stale hook loads after unmount or a source change.
+
+### Compatibility
+
+- Target Nitro Modules `>=0.33.9 <0.38.0` and pin Nitro and Nitrogen to 0.37.2 for development. Use the npm lockfile and React Native 0.83.10 for development.
+- Support React Native 0.88 type resolution and fail clearly for missing bundled assets.
+
+---
+
 ## [0.1.1] — 2026-04-14
 
 ### Fixed

@@ -7,8 +7,11 @@
 
 #include "HybridTfliteModel.hpp"
 #include "TensorHelpers.h"
+#include "DelegateThread.hpp"
 #include "jsi/Promise.h"
 #include "jsi/TypedArray.h"
+#include <cmath>
+#include <limits>
 #include <string>
 
 #ifdef ANDROID
@@ -19,6 +22,25 @@
 
 using namespace facebook;
 using namespace mrousavy;
+
+namespace {
+// JS getters may re-enter this model while reading inputs. Never block the JS
+// thread on a worklet or on that same getter. The next call can retry safely.
+class InterpreterGuard {
+public:
+  explicit InterpreterGuard(std::atomic_flag& busy) : _busy(busy) {
+    if (_busy.test_and_set(std::memory_order_acquire)) {
+      throw std::runtime_error("TFLite: This interpreter is already in use.");
+    }
+  }
+  ~InterpreterGuard() { _busy.clear(std::memory_order_release); }
+  InterpreterGuard(const InterpreterGuard&) = delete;
+  InterpreterGuard& operator=(const InterpreterGuard&) = delete;
+
+private:
+  std::atomic_flag& _busy;
+};
+} // namespace
 
 static std::string tfLiteStatusToString(TfLiteStatus status) {
   switch (status) {
@@ -45,14 +67,9 @@ static std::string tfLiteStatusToString(TfLiteStatus status) {
   }
 }
 
-HybridTfliteModel::HybridTfliteModel(TfLiteModel* model,
-                                       TfLiteInterpreter* interpreter,
-                                       Buffer modelData,
-                                       Delegate delegate,
-                                       DelegateDeleter delegateDeleter)
-    : HybridObject(TAG), _modelPtr(model), _interpreter(interpreter),
-      _delegate(delegate), _model(modelData),
-      _delegateDeleter(std::move(delegateDeleter)) {
+HybridTfliteModel::HybridTfliteModel(Resources resources, size_t byteSize, Delegate delegate)
+    : HybridObject(TAG), _resources(std::move(resources)), _interpreter(_resources.interpreter.get()),
+      _byteSize(byteSize), _delegate(delegate) {
   // Allocate memory for the model's input/output TFLTensors.
   TfLiteStatus status = TfLiteInterpreterAllocateTensors(_interpreter);
   if (status != kTfLiteOk) {
@@ -63,30 +80,18 @@ HybridTfliteModel::HybridTfliteModel(TfLiteModel* model,
 }
 
 HybridTfliteModel::~HybridTfliteModel() {
-  if (_model.data != nullptr) {
-    free(_model.data);
-    _model.data = nullptr;
-    _model.size = 0;
+#ifdef ANDROID
+  if (_delegate == AndroidGPU) {
+    nitrotflite::onDelegateThread(_delegate, [this] {
+      _resources.interpreter.reset();
+      _resources.delegate.reset();
+    });
   }
-  // Order matters: interpreter must be deleted before the delegate,
-  // and the delegate before the model.
-  if (_interpreter != nullptr) {
-    TfLiteInterpreterDelete(_interpreter);
-    _interpreter = nullptr;
-  }
-  // Delete the delegate (CoreML, Metal, NNAPI, GPU, etc.)
-  if (_delegateDeleter) {
-    _delegateDeleter();
-    _delegateDeleter = nullptr;
-  }
-  if (_modelPtr != nullptr) {
-    TfLiteModelDelete(_modelPtr);
-    _modelPtr = nullptr;
-  }
+#endif
 }
 
 size_t HybridTfliteModel::getExternalMemorySize() noexcept {
-  return _model.size;
+  return _byteSize;
 }
 
 std::string HybridTfliteModel::delegateToString() const {
@@ -106,23 +111,11 @@ std::string HybridTfliteModel::delegateToString() const {
   }
 }
 
-std::shared_ptr<TypedArrayBase>
-HybridTfliteModel::getOutputArrayForTensor(jsi::Runtime& runtime, const TfLiteTensor* tensor) {
-  auto name = std::string(TfLiteTensorName(tensor));
-  if (_outputBuffers.find(name) == _outputBuffers.end()) {
-    _outputBuffers[name] =
-        std::make_shared<TypedArrayBase>(TensorHelpers::createJSBufferForTensor(runtime, tensor));
-  }
-  return _outputBuffers[name];
-}
-
 void HybridTfliteModel::copyInputBuffers(jsi::Runtime& runtime, jsi::Object inputValues) {
-#if DEBUG
   if (!inputValues.isArray(runtime)) {
     throw jsi::JSError(runtime,
                        "TFLite: Input Values must be an array, one item for each input tensor!");
   }
-#endif
 
   jsi::Array array = inputValues.asArray(runtime);
   size_t count = array.size(runtime);
@@ -133,17 +126,10 @@ void HybridTfliteModel::copyInputBuffers(jsi::Runtime& runtime, jsi::Object inpu
 
   for (size_t i = 0; i < count; i++) {
     TfLiteTensor* tensor = TfLiteInterpreterGetInputTensor(_interpreter, i);
+    if (!tensor) throw jsi::JSError(runtime, "TFLite: Missing input tensor!");
     jsi::Object object = array.getValueAtIndex(runtime, i).asObject(runtime);
 
-#if DEBUG
-    if (!isTypedArray(runtime, object)) {
-      throw jsi::JSError(
-          runtime,
-          "TFLite: Input value is not a TypedArray! (Uint8Array, Float32Array, etc.)");
-    }
-#endif
-
-    TypedArrayBase inputBuffer = getTypedArray(runtime, std::move(object));
+    TypedArrayBase inputBuffer = getTypedArray(runtime, object);
     TensorHelpers::updateTensorFromJSBuffer(runtime, tensor, inputBuffer);
   }
 }
@@ -151,28 +137,22 @@ void HybridTfliteModel::copyInputBuffers(jsi::Runtime& runtime, jsi::Object inpu
 jsi::Value HybridTfliteModel::copyOutputBuffers(jsi::Runtime& runtime) {
   int outputTensorsCount = TfLiteInterpreterGetOutputTensorCount(_interpreter);
 
-  // Reuse a cached jsi::Array per runtime to avoid allocating a new one every
-  // inference call.  The array size only changes after reshapeInput().
-  auto runtimeKey = reinterpret_cast<uintptr_t>(&runtime);
-  if (_cachedOutputCount != outputTensorsCount ||
-      _outputResultCache.find(runtimeKey) == _outputResultCache.end()) {
-    _outputResultCache[runtimeKey] =
-        std::make_shared<jsi::Object>(jsi::Array(runtime, outputTensorsCount));
-    _cachedOutputCount = outputTensorsCount;
+  // JSI values belong to one runtime. Results must also survive the next invocation.
+  jsi::Array result(runtime, outputTensorsCount);
+  for (int i = 0; i < outputTensorsCount; ++i) {
+    const auto* tensor = TfLiteInterpreterGetOutputTensor(_interpreter, i);
+    if (!tensor) throw jsi::JSError(runtime, "TFLite: Missing output tensor!");
+    auto output = TensorHelpers::createJSBufferForTensor(runtime, tensor);
+    TensorHelpers::updateJSBufferFromTensor(runtime, output, tensor);
+    result.setValueAtIndex(runtime, i, output);
   }
-  auto& result = *_outputResultCache[runtimeKey];
-
-  for (size_t i = 0; i < outputTensorsCount; i++) {
-    const TfLiteTensor* outputTensor = TfLiteInterpreterGetOutputTensor(_interpreter, i);
-    auto outputBuffer = getOutputArrayForTensor(runtime, outputTensor);
-    TensorHelpers::updateJSBufferFromTensor(runtime, *outputBuffer, outputTensor);
-    result.asArray(runtime).setValueAtIndex(runtime, i, *outputBuffer);
-  }
-  return jsi::Value(runtime, result);
+  return result;
 }
 
 void HybridTfliteModel::runInference() {
-  TfLiteStatus status = TfLiteInterpreterInvoke(_interpreter);
+  const auto status = nitrotflite::onDelegateThread(_delegate, [this] {
+    return TfLiteInterpreterInvoke(_interpreter);
+  });
   if (status != kTfLiteOk) {
     throw std::runtime_error("TFLite: Failed to run TFLite Model! Status: " +
                              tfLiteStatusToString(status));
@@ -183,7 +163,10 @@ void HybridTfliteModel::runInference() {
 
 jsi::Value HybridTfliteModel::runSyncRaw(jsi::Runtime& runtime, const jsi::Value& thisValue,
                                           const jsi::Value* args, size_t count) {
-  // 1. Copy input data
+  if (count < 1 || !args[0].isObject()) {
+    throw jsi::JSError(runtime, "TFLite: runSync() requires an input array!");
+  }
+  InterpreterGuard guard(_busy);
   copyInputBuffers(runtime, args[0].asObject(runtime));
   // 2. Run inference
   runInference();
@@ -202,14 +185,9 @@ jsi::Value HybridTfliteModel::runAsyncRaw(jsi::Runtime& runtime, const jsi::Valu
   // so capturing `runtime` and `args` by reference is safe — they are guaranteed
   // to be alive for the duration of the lambda.
   auto promise = mrousavy::Promise::createPromise(runtime,
-      [this, &runtime, args](std::shared_ptr<mrousavy::Promise> promise) {
+      [this, &runtime, args, count](std::shared_ptr<mrousavy::Promise> promise) {
         try {
-          // 1. Copy input data
-          copyInputBuffers(runtime, args[0].asObject(runtime));
-          // 2. Run inference
-          runInference();
-          // 3. Copy output data and resolve
-          auto result = copyOutputBuffers(runtime);
+          auto result = runSyncRaw(runtime, jsi::Value::undefined(), args, count);
           promise->resolve(std::move(result));
         } catch (std::exception& error) {
           promise->reject(error.what());
@@ -220,6 +198,7 @@ jsi::Value HybridTfliteModel::runAsyncRaw(jsi::Runtime& runtime, const jsi::Valu
 
 jsi::Value HybridTfliteModel::getInputsRaw(jsi::Runtime& runtime, const jsi::Value& thisValue,
                                              const jsi::Value* args, size_t count) {
+  InterpreterGuard guard(_busy);
   int size = TfLiteInterpreterGetInputTensorCount(_interpreter);
   jsi::Array tensors(runtime, size);
   for (size_t i = 0; i < size; i++) {
@@ -236,6 +215,7 @@ jsi::Value HybridTfliteModel::getInputsRaw(jsi::Runtime& runtime, const jsi::Val
 
 jsi::Value HybridTfliteModel::getOutputsRaw(jsi::Runtime& runtime, const jsi::Value& thisValue,
                                               const jsi::Value* args, size_t count) {
+  InterpreterGuard guard(_busy);
   int size = TfLiteInterpreterGetOutputTensorCount(_interpreter);
   jsi::Array tensors(runtime, size);
   for (size_t i = 0; i < size; i++) {
@@ -264,48 +244,39 @@ jsi::Value HybridTfliteModel::reshapeInputRaw(jsi::Runtime& runtime,
         "TFLite: reshapeInput(inputIndex: number, shape: number[]) expects two arguments!");
   }
 
-  int inputIndex = static_cast<int>(args[0].asNumber());
-  int inputCount = TfLiteInterpreterGetInputTensorCount(_interpreter);
-  if (inputIndex < 0 || inputIndex >= inputCount) {
-    throw jsi::JSError(runtime,
-        "TFLite: inputIndex " + std::to_string(inputIndex) +
-        " is out of range (model has " + std::to_string(inputCount) + " inputs)!");
+  const double index = args[0].asNumber();
+  auto shapeArray = args[1].asObject(runtime).asArray(runtime);
+  const size_t dims = shapeArray.size(runtime);
+  if (dims == 0 || dims > std::numeric_limits<int>::max()) {
+    throw jsi::JSError(runtime, "TFLite: Invalid shape rank!");
   }
-
-  jsi::Array shapeArray = args[1].asObject(runtime).asArray(runtime);
-  size_t dims = shapeArray.size(runtime);
-  if (dims == 0) {
-    throw jsi::JSError(runtime, "TFLite: shape array must not be empty!");
-  }
-
   std::vector<int> newShape(dims);
-  for (size_t i = 0; i < dims; i++) {
-    jsi::Value v = shapeArray.getValueAtIndex(runtime, i);
-    if (!v.isNumber()) {
-      throw jsi::JSError(runtime, "TFLite: all shape values must be numbers!");
+  size_t elements = 1;
+  for (size_t i = 0; i < dims; ++i) {
+    const double value = shapeArray.getValueAtIndex(runtime, i).asNumber();
+    if (!std::isfinite(value) || value < 1 || value != std::trunc(value) ||
+        value > std::numeric_limits<int>::max() / elements) {
+      throw jsi::JSError(runtime, "TFLite: Expected positive integer dimensions within range!");
     }
-    newShape[i] = static_cast<int>(v.asNumber());
+    newShape[i] = static_cast<int>(value);
+    elements *= newShape[i];
   }
 
-  TfLiteStatus status = TfLiteInterpreterResizeInputTensor(
-      _interpreter, inputIndex, newShape.data(), static_cast<int>(dims));
-  if (status != kTfLiteOk) {
-    throw jsi::JSError(runtime,
-        "TFLite: TfLiteInterpreterResizeInputTensor failed for input " +
-        std::to_string(inputIndex) + "!");
+  InterpreterGuard guard(_busy);
+  if (!std::isfinite(index) || index != std::trunc(index) || index < 0 ||
+      index >= TfLiteInterpreterGetInputTensorCount(_interpreter)) {
+    throw jsi::JSError(runtime, "TFLite: Invalid input index!");
   }
-
-  status = TfLiteInterpreterAllocateTensors(_interpreter);
-  if (status != kTfLiteOk) {
-    throw jsi::JSError(runtime,
-        "TFLite: TfLiteInterpreterAllocateTensors failed after reshape!");
-  }
-
-  // Output buffer sizes may have changed — clear all caches so they are
-  // re-created on the next copyOutputBuffers call.
-  _outputBuffers.clear();
-  _outputResultCache.clear();
-  _cachedOutputCount = -1;
+  const int inputIndex = static_cast<int>(index);
+  nitrotflite::onDelegateThread(_delegate, [&] {
+    if (TfLiteInterpreterResizeInputTensor(_interpreter, inputIndex, newShape.data(),
+                                          static_cast<int>(dims)) != kTfLiteOk) {
+      throw std::runtime_error("TFLite: Could not resize input " + std::to_string(inputIndex));
+    }
+    if (TfLiteInterpreterAllocateTensors(_interpreter) != kTfLiteOk) {
+      throw std::runtime_error("TFLite: Could not allocate tensors after reshape.");
+    }
+  });
 
   return jsi::Value::undefined();
 }

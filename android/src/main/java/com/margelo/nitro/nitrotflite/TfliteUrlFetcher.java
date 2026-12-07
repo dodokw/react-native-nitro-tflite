@@ -3,7 +3,6 @@ package com.margelo.nitro.nitrotflite;
 import android.annotation.SuppressLint;
 import android.content.Context;
 import android.net.Uri;
-import android.util.Log;
 
 import com.facebook.proguard.annotations.DoNotStrip;
 
@@ -14,6 +13,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.lang.ref.WeakReference;
 import java.util.Objects;
+import java.util.concurrent.TimeUnit;
 
 import okhttp3.OkHttpClient;
 import okhttp3.Request;
@@ -26,9 +26,30 @@ import okhttp3.ResponseBody;
  */
 @DoNotStrip
 public class TfliteUrlFetcher {
-    private static final String TAG = "NitroTflite";
+    private static final long MAX_DOWNLOAD_BYTES = 512L * 1024 * 1024;
     private static WeakReference<Context> weakContext;
-    private static final OkHttpClient client = new OkHttpClient();
+    private static final OkHttpClient client = new OkHttpClient.Builder()
+            .callTimeout(5, TimeUnit.MINUTES)
+            .build();
+
+    // Only messages created here may cross JNI. System exceptions can contain signed URLs.
+    private static final class FetchException extends IOException {
+        FetchException(String message) { super(message); }
+    }
+
+    @DoNotStrip
+    private static native void reportProgress(double progress);
+
+    @DoNotStrip
+    private static byte[] fetchModel(String url, boolean trackProgress) throws IOException {
+        try {
+            return fetchByteDataFromUrl(url, trackProgress ? TfliteUrlFetcher::reportProgress : null);
+        } catch (FetchException error) {
+            throw error;
+        } catch (Exception error) {
+            throw new IOException("TFLite: Unable to read model data.");
+        }
+    }
 
     /** Callback interface for download progress. Called from JNI. */
     @DoNotStrip
@@ -57,8 +78,6 @@ public class TfliteUrlFetcher {
 
     @DoNotStrip
     public static byte[] fetchByteDataFromUrl(String url, ProgressListener listener) throws Exception {
-        Log.i(TAG, "Loading byte data from URL: " + url + "...");
-
         Uri uri = null;
         Integer resourceId = null;
         if (url.contains("://")) {
@@ -72,29 +91,29 @@ public class TfliteUrlFetcher {
 
         if (uri != null) {
             if (Objects.equals(uri.getScheme(), "file")) {
-                // Local file — no meaningful progress, report 100% at end.
+                // The factory reports completion after a successful fetch.
                 String path = Objects.requireNonNull(uri.getPath(), "File path cannot be null");
                 File file = new File(path);
 
                 if (!file.exists() || !file.canRead()) {
-                    throw new IOException("File does not exist or is not readable: " + path);
+                    throw new FetchException("Model file does not exist or is not readable.");
                 }
 
                 if (!file.getName().toLowerCase().endsWith(".tflite")) {
-                    throw new SecurityException("Only .tflite files are allowed");
+                    throw new FetchException("Only .tflite files are allowed");
                 }
 
                 try (FileInputStream stream = new FileInputStream(file)) {
-                    byte[] data = getLocalFileBytes(stream, file);
-                    if (listener != null) listener.onProgress(1.0);
-                    return data;
+                    return getLocalFileBytes(stream, file);
                 }
             } else {
-                // Network URL — stream with progress.
+                if (!"http".equalsIgnoreCase(uri.getScheme()) && !"https".equalsIgnoreCase(uri.getScheme())) {
+                    throw new FetchException("Unsupported model URL scheme.");
+                }
                 Request request = new Request.Builder().url(uri.toString()).build();
                 try (Response response = client.newCall(request).execute()) {
                     if (!response.isSuccessful() || response.body() == null) {
-                        throw new RuntimeException("Response was not successful: " + response.code());
+                        throw new FetchException("TFLite: HTTP " + response.code());
                     }
                     return streamWithProgress(response.body(), listener);
                 }
@@ -111,12 +130,10 @@ public class TfliteUrlFetcher {
                 while ((length = stream.read(buffer)) != -1) {
                     byteStream.write(buffer, 0, length);
                 }
-                if (listener != null) listener.onProgress(1.0);
                 return byteStream.toByteArray();
             }
         } else {
-            throw new Exception("Input is neither a valid URL, nor a resourceId - " +
-                    "cannot load TFLite model! (Input: " + url + ")");
+            throw new FetchException("Invalid model URL or missing bundled resource.");
         }
     }
 
@@ -124,23 +141,27 @@ public class TfliteUrlFetcher {
     private static byte[] streamWithProgress(ResponseBody body, ProgressListener listener)
             throws IOException {
         long contentLength = body.contentLength(); // -1 if unknown
+        if (contentLength > MAX_DOWNLOAD_BYTES) {
+            throw new FetchException("TFLite: Download exceeds 512 MiB.");
+        }
         ByteArrayOutputStream out = new ByteArrayOutputStream();
         byte[] buffer = new byte[8192];
         long downloaded = 0;
         int read;
         try (InputStream in = body.byteStream()) {
             while ((read = in.read(buffer)) != -1) {
-                out.write(buffer, 0, read);
                 downloaded += read;
-                if (listener != null) {
-                    double progress = contentLength > 0
-                            ? (double) downloaded / (double) contentLength
-                            : -1.0;
-                    listener.onProgress(Math.min(progress, 1.0));
+                if (downloaded > MAX_DOWNLOAD_BYTES) {
+                    throw new FetchException("TFLite: Download exceeds 512 MiB.");
+                }
+                out.write(buffer, 0, read);
+                if (listener != null && contentLength > downloaded) {
+                    listener.onProgress((double) downloaded / contentLength);
+                } else if (listener != null && contentLength < 0 && downloaded == read) {
+                    listener.onProgress(-1.0);
                 }
             }
         }
-        if (listener != null) listener.onProgress(1.0);
         return out.toByteArray();
     }
 
@@ -158,7 +179,7 @@ public class TfliteUrlFetcher {
         }
 
         if (bytesRead != fileSize) {
-            throw new IOException("Could not completely read file " + file.getName());
+            throw new FetchException("Could not completely read model file.");
         }
 
         return data;

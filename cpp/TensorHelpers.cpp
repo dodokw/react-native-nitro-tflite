@@ -119,25 +119,13 @@ size_t TensorHelpers::getTFLTensorDataTypeSize(TfLiteType dataType) {
   }
 }
 
-int getTensorTotalLength(const TfLiteTensor* tensor) {
-  int dimensions = TfLiteTensorNumDims(tensor);
-  if (dimensions < 1) {
-    // TODO: Handle error here, there is something wrong with this tensor...
-    return 0;
-  }
-
-  int size = 1;
-  for (size_t i = 0; i < dimensions; i++) {
-    size *= TfLiteTensorDim(tensor, i);
-  }
-  return size;
-}
-
 TypedArrayBase TensorHelpers::createJSBufferForTensor(jsi::Runtime& runtime,
                                                       const TfLiteTensor* tensor) {
-  int size = getTensorTotalLength(tensor);
-
-  auto dataType = TfLiteTensorType(tensor);
+  const auto dataType = TfLiteTensorType(tensor);
+  const size_t bytes = TfLiteTensorByteSize(tensor);
+  const size_t width = getTFLTensorDataTypeSize(dataType);
+  if (bytes % width != 0) throw std::runtime_error("TFLite: Invalid output tensor size!");
+  const size_t size = bytes / width;
   switch (dataType) {
     case kTfLiteFloat32:
       return TypedArray<TypedArrayKind::Float32Array>(runtime, size);
@@ -168,115 +156,58 @@ TypedArrayBase TensorHelpers::createJSBufferForTensor(jsi::Runtime& runtime,
 
 void TensorHelpers::updateJSBufferFromTensor(jsi::Runtime& runtime, TypedArrayBase& jsBuffer,
                                              const TfLiteTensor* tensor) {
-  auto name = std::string(TfLiteTensorName(tensor));
-  auto dataType = TfLiteTensorType(tensor);
-
-  void* data = TfLiteTensorData(tensor);
-  if (data == nullptr) {
-    [[unlikely]];
-    throw std::runtime_error("TFLite: Failed to get data from tensor \"" + name + "\"!");
+  const auto length = TfLiteTensorByteSize(tensor);
+  auto buffer = jsBuffer.getBuffer(runtime);
+  const auto offset = jsBuffer.byteOffset(runtime);
+  const auto viewLength = jsBuffer.byteLength(runtime);
+  const auto capacity = buffer.size(runtime);
+  if (length != viewLength || offset > capacity || length > capacity - offset) {
+    throw std::runtime_error("TFLite: Invalid output buffer size!");
   }
-
-  // count of bytes, may be larger than count of numbers (e.g. for float32)
-  int size = getTensorTotalLength(tensor) * getTFLTensorDataTypeSize(dataType);
-
-  switch (dataType) {
-    case kTfLiteFloat32:
-      getTypedArray(runtime, jsBuffer)
-          .as<TypedArrayKind::Float32Array>(runtime)
-          .updateUnsafe(runtime, (float32_t*)data, size);
-      break;
-    case kTfLiteFloat64:
-      getTypedArray(runtime, jsBuffer)
-          .as<TypedArrayKind::Float64Array>(runtime)
-          .updateUnsafe(runtime, (float64_t*)data, size);
-      break;
-    case kTfLiteInt8:
-      getTypedArray(runtime, jsBuffer)
-          .as<TypedArrayKind::Int8Array>(runtime)
-          .updateUnsafe(runtime, (int8_t*)data, size);
-      break;
-    case kTfLiteInt16:
-      getTypedArray(runtime, jsBuffer)
-          .as<TypedArrayKind::Int16Array>(runtime)
-          .updateUnsafe(runtime, (int16_t*)data, size);
-      break;
-    case kTfLiteInt32:
-      getTypedArray(runtime, jsBuffer)
-          .as<TypedArrayKind::Int32Array>(runtime)
-          .updateUnsafe(runtime, (int32_t*)data, size);
-      break;
-    case kTfLiteUInt8:
-      getTypedArray(runtime, jsBuffer)
-          .as<TypedArrayKind::Uint8Array>(runtime)
-          .updateUnsafe(runtime, (uint8_t*)data, size);
-      break;
-    case kTfLiteUInt16:
-      getTypedArray(runtime, jsBuffer)
-          .as<TypedArrayKind::Uint16Array>(runtime)
-          .updateUnsafe(runtime, (uint16_t*)data, size);
-      break;
-    case kTfLiteUInt32:
-      getTypedArray(runtime, jsBuffer)
-          .as<TypedArrayKind::Uint32Array>(runtime)
-          .updateUnsafe(runtime, (uint32_t*)data, size);
-      break;
-    case kTfLiteInt64:
-      getTypedArray(runtime, jsBuffer)
-          .as<TypedArrayKind::BigInt64Array>(runtime)
-          .updateUnsafe(runtime, (int64_t*)data, size);
-      break;
-    case kTfLiteUInt64:
-      getTypedArray(runtime, jsBuffer)
-          .as<TypedArrayKind::BigUint64Array>(runtime)
-          .updateUnsafe(runtime, (uint64_t*)data, size);
-      break;
-    default:
-      [[unlikely]];
-      throw jsi::JSError(runtime,
-                         "TFLite: Unsupported output data type! " + dataTypeToString(dataType));
+  if (length == 0) return;
+  auto* data = buffer.data(runtime);
+  if (!data || !TfLiteTensorData(tensor) ||
+      TfLiteTensorCopyToBuffer(tensor, data + offset, length) != kTfLiteOk) {
+    throw std::runtime_error("TFLite: Failed to copy output tensor!");
   }
 }
 
 void TensorHelpers::updateTensorFromJSBuffer(jsi::Runtime& runtime, TfLiteTensor* tensor,
                                              TypedArrayBase& jsBuffer) {
-#if DEBUG
-  // Validate data-type
-  TypedArrayKind kind = jsBuffer.getKind(runtime);
-  TfLiteType receivedType = getTFLDataTypeForTypedArrayKind(kind);
-  TfLiteType expectedType = TfLiteTensorType(tensor);
+  const auto receivedType = getTFLDataTypeForTypedArrayKind(jsBuffer.getKind(runtime));
+  const auto expectedType = TfLiteTensorType(tensor);
   if (receivedType != expectedType) {
-    [[unlikely]];
     throw std::runtime_error("TFLite: Invalid input type! Model expected " +
                              dataTypeToString(expectedType) + ", but received " +
                              dataTypeToString(receivedType) + "!");
   }
-#endif
 
-  std::string name = TfLiteTensorName(tensor);
-  jsi::ArrayBuffer buffer = jsBuffer.getBuffer(runtime);
-
-#if DEBUG
-  // Validate size
-  int inputBufferSize = buffer.size(runtime);
-  int tensorSize = getTensorTotalLength(tensor) * getTFLTensorDataTypeSize(tensor->type);
-  if (tensorSize != inputBufferSize) {
-    [[unlikely]];
-    throw std::runtime_error("TFLite: Input Buffer size (" + std::to_string(inputBufferSize) +
-                             ") does not match the Input Tensor's expected size (" +
-                             std::to_string(tensorSize) +
-                             ")! Make sure to resize the input values accordingly.");
+  // A subarray can cover only part of its backing ArrayBuffer. Read all JS
+  // properties before checking the final buffer size and taking its pointer.
+  auto buffer = jsBuffer.getBuffer(runtime);
+  const size_t offset = jsBuffer.byteOffset(runtime);
+  const size_t length = jsBuffer.byteLength(runtime);
+  const size_t capacity = buffer.size(runtime);
+  if (offset > capacity || length > capacity - offset) {
+    throw std::runtime_error("TFLite: Input view exceeds its backing ArrayBuffer!");
   }
-#endif
-
-  TfLiteTensorCopyFromBuffer(tensor, buffer.data(runtime) + jsBuffer.byteOffset(runtime),
-                             buffer.size(runtime));
+  const size_t expected = TfLiteTensorByteSize(tensor);
+  if (length != expected) {
+    throw std::runtime_error("TFLite: Input view has " + std::to_string(length) +
+                             " bytes, expected " + std::to_string(expected) + "!");
+  }
+  if (length == 0) return;
+  auto* data = buffer.data(runtime);
+  if (data == nullptr ||
+      TfLiteTensorCopyFromBuffer(tensor, data + offset, length) != kTfLiteOk) {
+    throw std::runtime_error("TFLite: Failed to copy input tensor!");
+  }
 }
 
 jsi::Object TensorHelpers::tensorToJSObject(jsi::Runtime& runtime, const TfLiteTensor* tensor) {
   jsi::Object result(runtime);
-  result.setProperty(runtime, "name",
-                     jsi::String::createFromUtf8(runtime, TfLiteTensorName(tensor)));
+  const char* name = TfLiteTensorName(tensor);
+  result.setProperty(runtime, "name", jsi::String::createFromUtf8(runtime, name ? name : ""));
   result.setProperty(
       runtime, "dataType",
       jsi::String::createFromUtf8(runtime, dataTypeToString(TfLiteTensorType(tensor))));

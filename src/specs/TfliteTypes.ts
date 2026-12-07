@@ -37,11 +37,7 @@ export interface Tensor {
  * - `android-gpu`  — Android GPU delegate (Android only)
  */
 export type TensorflowModelDelegate =
-  | 'default'
-  | 'metal'
-  | 'core-ml'
-  | 'nnapi'
-  | 'android-gpu'
+  'default' | 'metal' | 'core-ml' | 'nnapi' | 'android-gpu'
 
 type TypedArray =
   | Float32Array
@@ -58,13 +54,19 @@ type TypedArray =
 /**
  * A loaded TFLite model backed by a Nitro HybridObject.
  */
-export interface TensorflowModel extends HybridObject<{ ios: 'c++'; android: 'c++' }> {
+export interface TensorflowModel extends HybridObject<{
+  ios: 'c++'
+  android: 'c++'
+}> {
   /**
    * The computation delegate used by this Model.
    */
   delegate: TensorflowModelDelegate
+  /** Release this handle. Other handles to the same interpreter remain valid. */
+  dispose(): void
   /**
-   * Run the Tensorflow Model with the given input buffer asynchronously.
+   * Return inference results as a Promise. Inference still runs synchronously
+   * from the caller's perspective and may block the calling runtime.
    * The input buffer has to match the input tensor's shape.
    */
   run(input: TypedArray[]): Promise<TypedArray[]>
@@ -103,7 +105,10 @@ export interface TensorflowModel extends HybridObject<{ ios: 'c++'; android: 'c+
  * Factory HybridObject for loading TFLite models.
  * @internal - Use `loadTensorflowModel` from the public API instead.
  */
-export interface TfliteModelFactory extends HybridObject<{ ios: 'c++'; android: 'c++' }> {
+export interface TfliteModelFactory extends HybridObject<{
+  ios: 'c++'
+  android: 'c++'
+}> {
   /**
    * Load a TFLite model from the given URI.
    *
@@ -119,8 +124,7 @@ export interface TfliteModelFactory extends HybridObject<{ ios: 'c++'; android: 
   ): Promise<TensorflowModel>
   /**
    * Clear the in-memory model cache.
-   * Cached entries are weak references and are automatically released when
-   * the model is GC'd, but this method lets you eagerly free memory.
+   * Existing handles are unaffected. Call model.dispose() to release a handle.
    */
   clearCache(): void
 }

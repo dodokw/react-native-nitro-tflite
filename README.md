@@ -2,26 +2,24 @@
 
 High-performance TensorFlow Lite library for React Native, powered by **Nitro Modules**.
 
-> **Note:** This is an unofficial Nitro Module migration of [react-native-fast-tflite](https://github.com/mrousavy/react-native-fast-tflite), fully optimized for the New Architecture, Bridgeless mode, and Vision Camera frame processors.
+Based on [react-native-fast-tflite](https://github.com/margelo/react-native-fast-tflite), this package keeps the v2-style TypedArray API and single delegate argument. The upstream v3 API uses ArrayBuffers and an array of delegates.
 
 ## Features
 
-- ✅ **HybridObject-based** — No `install()` or global JSI functions
-- ✅ **Works from any frame processor / worklet** — Callable from any thread or runtime
-- ✅ **Bridge / Bridgeless agnostic** — Works on both architectures automatically
-- ✅ **Same API** — Drop-in replacement for `react-native-fast-tflite`
-- ✅ **Model caching** — Identical calls return the same model with zero re-allocation
-- ✅ **Progress callbacks** — Track large model downloads in real time
-- ✅ **Dynamic input shapes** — Resize input tensors at runtime
-- ✅ **Metal GPU delegate** (iOS) — Hardware-accelerated inference via Apple Metal
+- Pass TypedArrays directly, including correctly sized subarrays.
+- Reuse a loaded interpreter and resize dynamic input tensors.
+- Track remote model downloads on Android and iOS.
+- Run inference on CPU or select a platform delegate.
 
 ---
 
 ## Installation
 
 ```sh
-npm install react-native-nitro-tflite react-native-nitro-modules
+npm install react-native-nitro-tflite react-native-nitro-modules@0.37.2
 ```
+
+Use one copy of Nitro Modules in the app. Version 0.1.2 targets Nitro `>=0.33.9 <0.38.0`. Nitro 1.x requires different native registration APIs. Rebuild the native app after changing Nitro versions.
 
 ### iOS
 
@@ -67,6 +65,8 @@ const model = await loadTensorflowModel(require('./model.tflite'))
 const output = model.runSync([inputData])
 ```
 
+Use the exact input type and byte length for each tensor. Each call returns its own output arrays. Both `runSync()` and the Promise-returning `run()` currently block the calling runtime during inference.
+
 ### Load from URL
 
 ```ts
@@ -74,6 +74,8 @@ const model = await loadTensorflowModel({ url: 'https://example.com/model.tflite
 ```
 
 ---
+
+Load only trusted models. Use HTTPS for remote downloads. The loader accepts successful HTTP responses up to 512 MiB and applies a five-minute timeout. It buffers the download in memory, so the practical limit can be much lower. For bigger models, download separately, verify the file, and pass its local `file://` URL.
 
 ## Progress Callback
 
@@ -95,28 +97,26 @@ const model = await loadTensorflowModel(
 )
 ```
 
-> `progress` is in `[0, 1]`. Receives `-1` when the server does not send a `Content-Length` header.
+A successful download reports `1` once. This marks the end of the transfer. Await the load promise to verify that the model is usable. Unknown-length responses report `-1` before completion. Cache hits and local loads report only `1`.
 
 ---
 
 ## Model Caching
 
-Models are automatically cached in native memory by `URL + delegate`.  
-Calling `loadTensorflowModel` twice with the same arguments returns the **same model** instantly:
+Each load returns a separate handle. While a handle is alive, a later load with the same URL and delegate can reuse its interpreter. Reshaping changes the shared interpreter. Concurrent or reentrant access to a busy interpreter throws an error. Run one operation at a time or skip the busy frame in a worklet.
 
 ```ts
-const m1 = await loadTensorflowModel(require('./model.tflite'))
-const m2 = await loadTensorflowModel(require('./model.tflite')) // cache hit — instant
-// m1 and m2 share the same underlying TfLiteInterpreter
+import { clearTensorflowModelCache, loadTensorflowModel } from 'react-native-nitro-tflite'
+
+const source = require('./model.tflite')
+const m1 = await loadTensorflowModel(source)
+const m2 = await loadTensorflowModel(source)
+m1.dispose() // m2 remains usable
+clearTensorflowModelCache() // forget the mapping for future loads
+m2.dispose() // release the last handle when finished
 ```
 
-To eagerly free all cached models (e.g. on screen unmount):
-
-```ts
-import { clearTensorflowModelCache } from 'react-native-nitro-tflite'
-
-clearTensorflowModelCache()
-```
+Calling `dispose()` twice is safe. Previously saved methods from a disposed handle reject further use. Clearing the weak cache leaves active handles intact.
 
 ---
 
@@ -212,6 +212,12 @@ C++: HybridTfliteModelFactory::loadModelRaw()
 ```
 
 ---
+
+## Development
+
+Use Node.js 24 and npm. Run `npm ci`, `npm run typecheck`, and `npm run lint-ci`. The C++ bindings are registered manually. This package has no `.nitro.ts` files to regenerate.
+
+On macOS, test input copying against the React Native JSC runtime and LiteRT headers with `npm run test:input -- /path/to/litert-1.4.0.aar`. These tests stub the tensor copy API. See [device checks](tests/README.md) for real inference.
 
 ## License
 

@@ -11,10 +11,10 @@
 #include <NitroModules/HybridObject.hpp>
 #include "jsi/TypedArray.h"
 #include <jsi/jsi.h>
-#include <functional>
+#include <cstdlib>
+#include <atomic>
 #include <memory>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #ifdef ANDROID
@@ -37,16 +37,17 @@ public:
   // TFL Delegate Type
   enum Delegate { Default, Metal, CoreML, NnApi, AndroidGPU };
 
-  // DelegateDeleter: platform-specific cleanup for the TFLite delegate.
-  // Each delegate API has its own delete function.
-  using DelegateDeleter = std::function<void()>;
+  // Members are destroyed in reverse order, including on failed construction.
+  struct Resources {
+    std::unique_ptr<void, decltype(&std::free)> bytes{nullptr, &std::free};
+    std::unique_ptr<TfLiteModel, decltype(&TfLiteModelDelete)> model{nullptr, TfLiteModelDelete};
+    std::unique_ptr<TfLiteDelegate, void (*)(TfLiteDelegate*)> delegate{nullptr, nullptr};
+    std::unique_ptr<TfLiteInterpreter, decltype(&TfLiteInterpreterDelete)> interpreter{
+        nullptr, TfLiteInterpreterDelete};
+  };
 
-public:
-  explicit HybridTfliteModel(TfLiteModel* model,
-                               TfLiteInterpreter* interpreter,
-                               Buffer modelData,
-                               Delegate delegate,
-                               DelegateDeleter delegateDeleter = nullptr);
+  HybridTfliteModel(Resources resources, size_t byteSize, Delegate delegate);
+
   ~HybridTfliteModel() override;
 
   // HybridObject overrides
@@ -75,29 +76,17 @@ public:
   jsi::Value reshapeInputRaw(jsi::Runtime& runtime, const jsi::Value& thisValue,
                               const jsi::Value* args, size_t count);
 
-  // Internal helpers
+private:
   void copyInputBuffers(jsi::Runtime& runtime, jsi::Object inputValues);
   void runInference();
   jsi::Value copyOutputBuffers(jsi::Runtime& runtime);
-
-  std::shared_ptr<TypedArrayBase> getOutputArrayForTensor(jsi::Runtime& runtime,
-                                                          const TfLiteTensor* tensor);
-
   std::string delegateToString() const;
 
-private:
-  TfLiteModel* _modelPtr = nullptr;
-  TfLiteInterpreter* _interpreter = nullptr;
-  Delegate _delegate = Delegate::Default;
-  Buffer _model;
-  DelegateDeleter _delegateDeleter;  // cleans up the TFLite delegate on destruction
-
-  std::unordered_map<std::string, std::shared_ptr<TypedArrayBase>> _outputBuffers;
-
-  // Cached output result array — avoids allocating a new jsi::Array every inference.
-  // Keyed by runtime pointer since the array is runtime-specific.
-  std::unordered_map<uintptr_t, std::shared_ptr<jsi::Object>> _outputResultCache;
-  int _cachedOutputCount = -1;
+  Resources _resources;
+  TfLiteInterpreter* const _interpreter; // non-owning alias
+  const size_t _byteSize;
+  const Delegate _delegate;
+  std::atomic_flag _busy = ATOMIC_FLAG_INIT;
 
   static constexpr auto TAG = "TfliteModel";
 };

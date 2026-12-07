@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Image } from 'react-native'
 import { NitroModules } from 'react-native-nitro-modules'
 import type {
@@ -9,7 +9,8 @@ import type {
 } from './specs/TfliteTypes'
 
 // Create the factory HybridObject from the Nitro registry
-const factory = NitroModules.createHybridObject<TfliteModelFactory>('TfliteModelFactory')
+const factory =
+  NitroModules.createHybridObject<TfliteModelFactory>('TfliteModelFactory')
 
 // In React Native, `require(..)` returns a number.
 type Require = number
@@ -42,9 +43,18 @@ export type TensorflowPlugin =
  */
 function resolveSourceUri(source: ModelSource): string {
   if (typeof source === 'number') {
-    return Image.resolveAssetSource(source).uri
+    const asset = Image.resolveAssetSource(source)
+    if (!asset?.uri) {
+      throw new Error('TFLite: Unable to resolve the model asset.')
+    }
+    return asset.uri
   }
-  if (typeof source === 'object' && 'url' in source) {
+  if (
+    source &&
+    typeof source === 'object' &&
+    typeof source.url === 'string' &&
+    source.url.length > 0
+  ) {
     return source.url
   }
   throw new Error(
@@ -80,11 +90,8 @@ export function loadTensorflowModel(
 }
 
 /**
- * Eagerly clear the native model cache.
- *
- * Cached entries are automatically released when the JS model object is GC'd,
- * so calling this is optional. Use it to free memory proactively (e.g. when
- * navigating away from a screen that loaded multiple large models).
+ * Forget cached lookups. Existing handles keep their interpreter alive until
+ * disposed or collected. A subsequent load can create a new interpreter.
  */
 export function clearTensorflowModelCache(): void {
   factory.clearCache()
@@ -117,25 +124,28 @@ export function useTensorflowModel(
   // Stable dependency key — avoids re-loading when callers inline `{ url }` objects.
   const sourceKey = typeof source === 'number' ? source : source.url
 
-  // Keep a ref to the latest setState so the async callback never closes over a stale value.
-  const setStateRef = useRef(setState)
-  setStateRef.current = setState
-
-  const load = useCallback(async (): Promise<void> => {
-    setStateRef.current({ model: undefined, state: 'loading' })
-    try {
-      const m = await loadTensorflowModel(source, delegate)
-      setStateRef.current({ model: m, state: 'loaded' })
-    } catch (e) {
-      console.error('Failed to load Tensorflow Model!', e)
-      setStateRef.current({ model: undefined, state: 'error', error: e as Error })
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sourceKey, delegate])
-
   useEffect(() => {
+    let active = true
+    setState({ model: undefined, state: 'loading' })
+    async function load() {
+      try {
+        const current =
+          typeof sourceKey === 'number' ? sourceKey : { url: sourceKey }
+        const model = await loadTensorflowModel(current, delegate)
+        if (active) setState({ model, state: 'loaded' })
+        else model.dispose()
+      } catch (e) {
+        if (active) {
+          const error = e instanceof Error ? e : new Error(String(e))
+          setState({ model: undefined, state: 'error', error })
+        }
+      }
+    }
     load()
-  }, [load])
+    return () => {
+      active = false
+    }
+  }, [sourceKey, delegate])
 
   return state
 }

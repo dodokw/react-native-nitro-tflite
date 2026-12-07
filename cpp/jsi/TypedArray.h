@@ -70,25 +70,6 @@ template <> struct typedArrayTypeMap<TypedArrayKind::BigUint64Array> {
   typedef uint64_t type;
 };
 
-// Instance of this class will invalidate PropNameIDCache when destructor is called.
-// Attach this object to global in specific jsi::Runtime to make sure lifecycle of
-// the cache object is connected to the lifecycle of the js runtime
-class InvalidateCacheOnDestroy : public jsi::HostObject {
-public:
-  explicit InvalidateCacheOnDestroy(jsi::Runtime& runtime);
-  virtual ~InvalidateCacheOnDestroy();
-  virtual jsi::Value get(jsi::Runtime&, const jsi::PropNameID& name) {
-    return jsi::Value::null();
-  }
-  virtual void set(jsi::Runtime&, const jsi::PropNameID& name, const jsi::Value& value) {}
-  virtual std::vector<jsi::PropNameID> getPropertyNames(jsi::Runtime& rt) {
-    return {};
-  }
-
-private:
-  uintptr_t key;
-};
-
 class TypedArrayBase : public jsi::Object {
 public:
   template <TypedArrayKind T> using ContentType = typename typedArrayTypeMap<T>::type;

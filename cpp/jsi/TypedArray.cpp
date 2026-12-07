@@ -13,6 +13,8 @@
 #include "TypedArray.h"
 
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -23,71 +25,15 @@ namespace mrousavy {
 
 template <TypedArrayKind T> using ContentType = typename typedArrayTypeMap<T>::type;
 
-enum class Prop {
-  Buffer,            // "buffer"
-  Constructor,       // "constructor"
-  Name,              // "name"
-  Proto,             // "__proto__"
-  Length,            // "length"
-  ByteLength,        // "byteLength"
-  ByteOffset,        // "offset"
-  IsView,            // "isView"
-  ArrayBuffer,       // "ArrayBuffer"
-  Int8Array,         // "Int8Array"
-  Int16Array,        // "Int16Array"
-  Int32Array,        // "Int32Array"
-  Uint8Array,        // "Uint8Array"
-  Uint8ClampedArray, // "Uint8ClampedArray"
-  Uint16Array,       // "Uint16Array"
-  Uint32Array,       // "Uint32Array"
-  Float32Array,      // "Float32Array"
-  Float64Array,      // "Float64Array"
-  BigInt64Array,     // "BigInt64Array"
-  BigUint64Array,    // "BigUint64Array"
-};
-
-class PropNameIDCache {
-public:
-  const jsi::PropNameID& get(jsi::Runtime& runtime, Prop prop) {
-    auto key = reinterpret_cast<uintptr_t>(&runtime);
-    if (this->props.find(key) == this->props.end()) {
-      this->props[key] = std::unordered_map<Prop, std::unique_ptr<jsi::PropNameID>>();
-    }
-    if (!this->props[key][prop]) {
-      this->props[key][prop] = std::make_unique<jsi::PropNameID>(createProp(runtime, prop));
-    }
-    return *(this->props[key][prop]);
-  }
-
-  const jsi::PropNameID& getConstructorNameProp(jsi::Runtime& runtime, TypedArrayKind kind);
-
-  void invalidate(uintptr_t key) {
-    if (props.find(key) != props.end()) {
-      props[key].clear();
-    }
-  }
-
-private:
-  std::unordered_map<uintptr_t, std::unordered_map<Prop, std::unique_ptr<jsi::PropNameID>>> props;
-
-  jsi::PropNameID createProp(jsi::Runtime& runtime, Prop prop);
-};
-
-PropNameIDCache propNameIDCache;
-
-InvalidateCacheOnDestroy::InvalidateCacheOnDestroy(jsi::Runtime& runtime) {
-  key = reinterpret_cast<uintptr_t>(&runtime);
-}
-InvalidateCacheOnDestroy::~InvalidateCacheOnDestroy() {
-  propNameIDCache.invalidate(key);
-}
+// Runtime-owned property IDs cannot be kept in a process-wide cache.
+static const char* constructorName(TypedArrayKind kind);
 
 TypedArrayKind getTypedArrayKindForName(const std::string& name);
 
 TypedArrayBase::TypedArrayBase(jsi::Runtime& runtime, size_t size, TypedArrayKind kind)
     : TypedArrayBase(
           runtime, runtime.global()
-                       .getProperty(runtime, propNameIDCache.getConstructorNameProp(runtime, kind))
+                       .getProperty(runtime, constructorName(kind))
                        .asObject(runtime)
                        .asFunction(runtime)
                        .callAsConstructor(runtime, {static_cast<double>(size)})
@@ -97,32 +43,41 @@ TypedArrayBase::TypedArrayBase(jsi::Runtime& runtime, const jsi::Object& obj)
     : jsi::Object(jsi::Value(runtime, obj).asObject(runtime)) {}
 
 TypedArrayKind TypedArrayBase::getKind(jsi::Runtime& runtime) const {
-  auto constructorName = this->getProperty(runtime, propNameIDCache.get(runtime, Prop::Constructor))
+  auto constructorName = this->getProperty(runtime, "constructor")
                              .asObject(runtime)
-                             .getProperty(runtime, propNameIDCache.get(runtime, Prop::Name))
+                             .getProperty(runtime, "name")
                              .asString(runtime)
                              .utf8(runtime);
   return getTypedArrayKindForName(constructorName);
 }
 
 size_t TypedArrayBase::size(jsi::Runtime& runtime) const {
-  return getProperty(runtime, propNameIDCache.get(runtime, Prop::Length)).asNumber();
+  return getProperty(runtime, "length").asNumber();
 }
 
 size_t TypedArrayBase::length(jsi::Runtime& runtime) const {
-  return getProperty(runtime, propNameIDCache.get(runtime, Prop::Length)).asNumber();
+  return getProperty(runtime, "length").asNumber();
+}
+
+// JS properties can be shadowed. Reject invalid values before conversion to size_t.
+static size_t checkedByteCount(double value) {
+  if (!std::isfinite(value) || value < 0 || value != std::trunc(value) ||
+      value >= std::ldexp(1.0, std::numeric_limits<size_t>::digits)) {
+    throw std::runtime_error("TFLite: Invalid TypedArray byte offset or length!");
+  }
+  return static_cast<size_t>(value);
 }
 
 size_t TypedArrayBase::byteLength(jsi::Runtime& runtime) const {
-  return getProperty(runtime, propNameIDCache.get(runtime, Prop::ByteLength)).asNumber();
+  return checkedByteCount(getProperty(runtime, "byteLength").asNumber());
 }
 
 size_t TypedArrayBase::byteOffset(jsi::Runtime& runtime) const {
-  return getProperty(runtime, propNameIDCache.get(runtime, Prop::ByteOffset)).asNumber();
+  return checkedByteCount(getProperty(runtime, "byteOffset").asNumber());
 }
 
 bool TypedArrayBase::hasBuffer(jsi::Runtime& runtime) const {
-  auto buffer = getProperty(runtime, propNameIDCache.get(runtime, Prop::Buffer));
+  auto buffer = getProperty(runtime, "buffer");
   return buffer.isObject() && buffer.asObject(runtime).isArrayBuffer(runtime);
 }
 
@@ -133,7 +88,7 @@ std::vector<uint8_t> TypedArrayBase::toVector(jsi::Runtime& runtime) {
 }
 
 jsi::ArrayBuffer TypedArrayBase::getBuffer(jsi::Runtime& runtime) const {
-  auto buffer = getProperty(runtime, propNameIDCache.get(runtime, Prop::Buffer));
+  auto buffer = getProperty(runtime, "buffer");
   if (buffer.isObject() && buffer.asObject(runtime).isArrayBuffer(runtime)) {
     return buffer.asObject(runtime).getArrayBuffer(runtime);
   } else {
@@ -143,9 +98,9 @@ jsi::ArrayBuffer TypedArrayBase::getBuffer(jsi::Runtime& runtime) const {
 
 bool isTypedArray(jsi::Runtime& runtime, const jsi::Object& jsObj) {
   auto jsVal = runtime.global()
-                   .getProperty(runtime, propNameIDCache.get(runtime, Prop::ArrayBuffer))
+                   .getProperty(runtime, "ArrayBuffer")
                    .asObject(runtime)
-                   .getProperty(runtime, propNameIDCache.get(runtime, Prop::IsView))
+                   .getProperty(runtime, "isView")
                    .asObject(runtime)
                    .asFunction(runtime)
                    .callWithThis(runtime, runtime.global(), {jsi::Value(runtime, jsObj)});
@@ -157,18 +112,10 @@ bool isTypedArray(jsi::Runtime& runtime, const jsi::Object& jsObj) {
 }
 
 TypedArrayBase getTypedArray(jsi::Runtime& runtime, const jsi::Object& jsObj) {
-  auto jsVal = runtime.global()
-                   .getProperty(runtime, propNameIDCache.get(runtime, Prop::ArrayBuffer))
-                   .asObject(runtime)
-                   .getProperty(runtime, propNameIDCache.get(runtime, Prop::IsView))
-                   .asObject(runtime)
-                   .asFunction(runtime)
-                   .callWithThis(runtime, runtime.global(), {jsi::Value(runtime, jsObj)});
-  if (jsVal.isBool()) {
-    return TypedArrayBase(runtime, jsObj);
-  } else {
-    throw std::runtime_error("value is not a boolean");
+  if (!isTypedArray(runtime, jsObj)) {
+    throw std::runtime_error("TFLite: Expected a TypedArray!");
   }
+  return TypedArrayBase(runtime, jsObj);
 }
 
 std::vector<uint8_t> arrayBufferToVector(jsi::Runtime& runtime, jsi::Object& jsObj) {
@@ -179,7 +126,7 @@ std::vector<uint8_t> arrayBufferToVector(jsi::Runtime& runtime, jsi::Object& jsO
 
   uint8_t* dataBlock = jsArrayBuffer.data(runtime);
   size_t blockSize =
-      jsArrayBuffer.getProperty(runtime, propNameIDCache.get(runtime, Prop::ByteLength)).asNumber();
+      jsArrayBuffer.getProperty(runtime, "byteLength").asNumber();
   return std::vector<uint8_t>(dataBlock, dataBlock + blockSize);
 }
 
@@ -241,83 +188,34 @@ template <TypedArrayKind T> uint8_t* TypedArray<T>::data(jsi::Runtime& runtime) 
   return getBuffer(runtime).data(runtime) + byteOffset(runtime);
 }
 
-const jsi::PropNameID& PropNameIDCache::getConstructorNameProp(jsi::Runtime& runtime,
-                                                               TypedArrayKind kind) {
+static const char* constructorName(TypedArrayKind kind) {
   switch (kind) {
     case TypedArrayKind::Int8Array:
-      return get(runtime, Prop::Int8Array);
+      return "Int8Array";
     case TypedArrayKind::Int16Array:
-      return get(runtime, Prop::Int16Array);
+      return "Int16Array";
     case TypedArrayKind::Int32Array:
-      return get(runtime, Prop::Int32Array);
+      return "Int32Array";
     case TypedArrayKind::Uint8Array:
-      return get(runtime, Prop::Uint8Array);
+      return "Uint8Array";
     case TypedArrayKind::Uint8ClampedArray:
-      return get(runtime, Prop::Uint8ClampedArray);
+      return "Uint8ClampedArray";
     case TypedArrayKind::Uint16Array:
-      return get(runtime, Prop::Uint16Array);
+      return "Uint16Array";
     case TypedArrayKind::Uint32Array:
-      return get(runtime, Prop::Uint32Array);
+      return "Uint32Array";
     case TypedArrayKind::Float32Array:
-      return get(runtime, Prop::Float32Array);
+      return "Float32Array";
     case TypedArrayKind::Float64Array:
-      return get(runtime, Prop::Float64Array);
+      return "Float64Array";
     case TypedArrayKind::BigInt64Array:
-      return get(runtime, Prop::BigInt64Array);
+      return "BigInt64Array";
     case TypedArrayKind::BigUint64Array:
-      return get(runtime, Prop::BigUint64Array);
+      return "BigUint64Array";
   }
 }
 
-jsi::PropNameID PropNameIDCache::createProp(jsi::Runtime& runtime, Prop prop) {
-  auto create = [&](const std::string& propName) {
-    return jsi::PropNameID::forUtf8(runtime, propName);
-  };
-  switch (prop) {
-    case Prop::Buffer:
-      return create("buffer");
-    case Prop::Constructor:
-      return create("constructor");
-    case Prop::Name:
-      return create("name");
-    case Prop::Proto:
-      return create("__proto__");
-    case Prop::Length:
-      return create("length");
-    case Prop::ByteLength:
-      return create("byteLength");
-    case Prop::ByteOffset:
-      return create("byteOffset");
-    case Prop::IsView:
-      return create("isView");
-    case Prop::ArrayBuffer:
-      return create("ArrayBuffer");
-    case Prop::Int8Array:
-      return create("Int8Array");
-    case Prop::Int16Array:
-      return create("Int16Array");
-    case Prop::Int32Array:
-      return create("Int32Array");
-    case Prop::Uint8Array:
-      return create("Uint8Array");
-    case Prop::Uint8ClampedArray:
-      return create("Uint8ClampedArray");
-    case Prop::Uint16Array:
-      return create("Uint16Array");
-    case Prop::Uint32Array:
-      return create("Uint32Array");
-    case Prop::Float32Array:
-      return create("Float32Array");
-    case Prop::Float64Array:
-      return create("Float64Array");
-    case Prop::BigInt64Array:
-      return create("BigInt64Array");
-    case Prop::BigUint64Array:
-      return create("BigUint64Array");
-  }
-}
-
-std::unordered_map<std::string, TypedArrayKind> nameToKindMap = {
+static const std::unordered_map<std::string, TypedArrayKind> nameToKindMap = {
     {"Int8Array", TypedArrayKind::Int8Array},
     {"Int16Array", TypedArrayKind::Int16Array},
     {"Int32Array", TypedArrayKind::Int32Array},
@@ -332,7 +230,9 @@ std::unordered_map<std::string, TypedArrayKind> nameToKindMap = {
 };
 
 TypedArrayKind getTypedArrayKindForName(const std::string& name) {
-  return nameToKindMap.at(name);
+  const auto it = nameToKindMap.find(name);
+  if (it == nameToKindMap.end()) throw std::runtime_error("TFLite: Unsupported TypedArray type!");
+  return it->second;
 }
 
 template class TypedArray<TypedArrayKind::Int8Array>;

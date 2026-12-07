@@ -8,22 +8,12 @@
 #include "HybridTfliteModelFactory.hpp"
 #include "HybridTfliteModel.hpp"
 #include "TfliteModelHostObject.hpp"
-#include "jsi/Promise.h"
-#include <NitroModules/HybridObjectRegistry.hpp>
-#include <NitroModules/Dispatcher.hpp>
-#include <chrono>
+#include "DelegateThread.hpp"
+#include <NitroModules/JSIConverter.hpp>
+#include <NitroModules/Promise.hpp>
+#include <NitroModules/ThreadPool.hpp>
 #include <mutex>
-#include <thread>
-
-#ifdef ANDROID
-#include <android/log.h>
-#define LOG_TAG "NitroTflite"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
-#else
-#define LOGI(...)
-#define LOGE(...)
-#endif
+#include <stdexcept>
 
 #ifdef ANDROID
 #include <tflite/c/c_api.h>
@@ -43,6 +33,61 @@
 
 using namespace facebook;
 
+static std::shared_ptr<HybridTfliteModel> createModel(
+    HybridTfliteModel::Resources resources, size_t byteSize, HybridTfliteModel::Delegate delegateType) {
+  resources.model.reset(TfLiteModelCreate(resources.bytes.get(), byteSize));
+  if (!resources.model) throw std::runtime_error("TFLite: Invalid model data.");
+
+  std::unique_ptr<TfLiteInterpreterOptions, decltype(&TfLiteInterpreterOptionsDelete)> options(
+      TfLiteInterpreterOptionsCreate(), TfLiteInterpreterOptionsDelete);
+  if (!options) throw std::runtime_error("TFLite: Cannot create interpreter options.");
+  using Delegate = HybridTfliteModel::Delegate;
+  switch (delegateType) {
+    case Delegate::Default:
+      break;
+    case Delegate::CoreML: {
+#if FAST_TFLITE_ENABLE_CORE_ML
+      TfLiteCoreMlDelegateOptions config{};
+      config.coreml_version = 3;
+      resources.delegate = {TfLiteCoreMlDelegateCreate(&config), TfLiteCoreMlDelegateDelete};
+      break;
+#else
+      throw std::runtime_error("CoreML Delegate is not enabled! Set $EnableCoreMLDelegate to true in Podfile and rebuild.");
+#endif
+    }
+    case Delegate::Metal:
+#if FAST_TFLITE_ENABLE_METAL
+      resources.delegate = {TFLGpuDelegateCreate(nullptr), TFLGpuDelegateDelete};
+      break;
+#else
+      throw std::runtime_error("Metal Delegate is not enabled! Set $EnableMetalDelegate to true in Podfile and rebuild.");
+#endif
+#ifdef ANDROID
+    case Delegate::NnApi: {
+      auto config = TfLiteNnapiDelegateOptionsDefault();
+      resources.delegate = {TfLiteNnapiDelegateCreate(&config), TfLiteNnapiDelegateDelete};
+      break;
+    }
+    case Delegate::AndroidGPU: {
+      auto config = TfLiteGpuDelegateOptionsV2Default();
+      resources.delegate = {TfLiteGpuDelegateV2Create(&config), TfLiteGpuDelegateV2Delete};
+      break;
+    }
+#else
+    case Delegate::NnApi:
+    case Delegate::AndroidGPU:
+      throw std::runtime_error("TFLite: Requested delegate is only supported on Android!");
+#endif
+  }
+  if (delegateType != Delegate::Default) {
+    if (!resources.delegate) throw std::runtime_error("TFLite: Requested delegate is unavailable.");
+    TfLiteInterpreterOptionsAddDelegate(options.get(), resources.delegate.get());
+  }
+  resources.interpreter.reset(TfLiteInterpreterCreate(resources.model.get(), options.get()));
+  if (!resources.interpreter) throw std::runtime_error("TFLite: Failed to create interpreter.");
+  return std::make_shared<HybridTfliteModel>(std::move(resources), byteSize, delegateType);
+}
+
 // ────────────────────────────────────────────────────────────────
 // Statics
 // ────────────────────────────────────────────────────────────────
@@ -56,6 +101,7 @@ HybridTfliteModelFactory::HybridTfliteModelFactory()
     : HybridObject(TAG) {}
 
 void HybridTfliteModelFactory::setFetchURLFunc(FetchURLFunc fetchFunc) {
+  std::lock_guard lock(_cacheMutex);
   _fetchURL = std::move(fetchFunc);
 }
 
@@ -72,7 +118,6 @@ std::shared_ptr<HybridTfliteModelFactory> HybridTfliteModelFactory::getOrCreate(
 void HybridTfliteModelFactory::clearModelCache() {
   std::lock_guard<std::mutex> lock(_cacheMutex);
   _modelCache.clear();
-  LOGI("Model cache cleared");
 }
 
 // ────────────────────────────────────────────────────────────────
@@ -127,224 +172,64 @@ jsi::Value HybridTfliteModelFactory::loadModelRaw(jsi::Runtime& runtime,
   // delegates is treated as distinct entries.
   std::string cacheKey = modelPath + ":" + delegateStr;
 
-  auto fetchURL = _fetchURL;
-  if (!fetchURL) {
-    throw jsi::JSError(runtime, "TFLite: Platform fetch function not set! "
-                                "Make sure the native module is properly initialized.");
+  // Let Nitro marshal callbacks back to their owning runtime, even during reload.
+  ProgressCallback progress;
+  if (count > 2 && args[2].isObject() && args[2].asObject(runtime).isFunction(runtime)) {
+    progress = JSIConverter<ProgressCallback>::fromJSI(runtime, args[2]);
   }
+  using Load = margelo::nitro::Promise<std::shared_ptr<TfliteModelHostObject>>;
+  auto pending = Load::create();
+  auto result = JSIConverter<decltype(pending)>::toJSI(runtime, pending);
 
-  // JS-thread dispatcher so we can safely call resolve/reject from background.
-  auto dispatcher = margelo::nitro::Dispatcher::getRuntimeGlobalDispatcher(runtime);
-
-  // ── Extract optional onProgress callback ────────────────────────────────
-  // Store the raw runtime pointer so we can call back on the JS thread.
-  // The runtime outlives the loading operation in all normal RN lifecycles.
-  jsi::Runtime* runtimePtr = &runtime;
-  std::shared_ptr<jsi::Function> progressFn;
-  if (count > 2 && args[2].isObject()) {
-    auto obj = args[2].asObject(runtime);
-    if (obj.isFunction(runtime)) {
-      progressFn = std::make_shared<jsi::Function>(obj.asFunction(runtime));
-    }
-  }
-
-  // Build a C++ progress callback that marshals calls to the JS thread.
-  ProgressCallback cppProgress = nullptr;
-  if (progressFn) {
-    cppProgress = [dispatcher, progressFn, runtimePtr](double progress) {
-      dispatcher->runAsync([progressFn, progress, runtimePtr]() {
-        progressFn->call(*runtimePtr, jsi::Value(progress));
-      });
-    };
-  }
-
-  // ── Check in-memory cache first (on JS thread, no async needed) ─────────
+  FetchURLFunc fetch;
+  std::shared_ptr<HybridTfliteModel> cached;
   {
-    std::lock_guard<std::mutex> lock(_cacheMutex);
+    std::lock_guard lock(_cacheMutex);
+    fetch = _fetchURL;
     auto it = _modelCache.find(cacheKey);
     if (it != _modelCache.end()) {
-      auto cached = it->second.lock();
-      if (cached) {
-        LOGI("Cache hit for model: %s [%s]", modelPath.c_str(), delegateStr.c_str());
-        // Fire progress at 100% to keep the caller consistent.
-        if (cppProgress) cppProgress(1.0);
-        return mrousavy::Promise::createPromise(runtime,
-            [dispatcher, cached](std::shared_ptr<mrousavy::Promise> promise) {
-              dispatcher->runAsync([promise, cached]() {
-                auto hostObject = std::make_shared<TfliteModelHostObject>(cached);
-                auto result = jsi::Object::createFromHostObject(promise->runtime, hostObject);
-                promise->resolve(jsi::Value(std::move(result)));
-              });
-            });
-      } else {
-        // Stale entry — weak_ptr expired, remove it.
-        _modelCache.erase(it);
-      }
+      cached = it->second.lock();
+      if (!cached) _modelCache.erase(it);
     }
   }
+  if (cached) {
+    if (progress) progress(1.0);
+    pending->resolve(std::make_shared<TfliteModelHostObject>(cached));
+    return result;
+  }
+  if (!fetch) throw jsi::JSError(runtime, "TFLite: Platform fetch function not set!");
 
-  // ── Load on a background thread ─────────────────────────────────────────
-  auto promise = mrousavy::Promise::createPromise(runtime,
-      [this, fetchURL, dispatcher, modelPath, delegateStr, delegateType, cacheKey, cppProgress]
-      (std::shared_ptr<mrousavy::Promise> promise) {
-        std::thread([this, fetchURL, dispatcher, modelPath, delegateStr, delegateType,
-                     cacheKey, cppProgress, promise]() {
-          try {
-            auto start = std::chrono::steady_clock::now();
-            LOGI("Loading model from: %s", modelPath.c_str());
-
-            // ── Fetch bytes (platform-specific; progress forwarded) ────────
-            Buffer buffer = fetchURL(modelPath, cppProgress);
-            LOGI("Fetched %zu bytes for model", buffer.size);
-
-            // Fire 100% if we haven't already.
-            if (cppProgress) cppProgress(1.0);
-
-            // ── Create TFLite model ───────────────────────────────────────
-            auto model = TfLiteModelCreate(buffer.data, buffer.size);
-            if (model == nullptr) {
-              auto msg = std::string("Failed to load model from \"") + modelPath + "\"!";
-              dispatcher->runAsync([promise, msg = std::move(msg)]() {
-                promise->reject(msg);
-              });
-              return;
-            }
-
-            // ── Configure interpreter options ─────────────────────────────
-            auto options = TfLiteInterpreterOptionsCreate();
-
-            // Delegate cleanup function — called by ~HybridTfliteModel after
-            // the interpreter is deleted. Each delegate API has its own
-            // destruction function, so we capture it in a lambda.
-            HybridTfliteModel::DelegateDeleter delegateDeleter = nullptr;
-
-            switch (delegateType) {
-              case HybridTfliteModel::Delegate::CoreML: {
-#if FAST_TFLITE_ENABLE_CORE_ML
-                TfLiteCoreMlDelegateOptions delegateOptions;
-                auto delegate = TfLiteCoreMlDelegateCreate(&delegateOptions);
-                TfLiteInterpreterOptionsAddDelegate(options, delegate);
-                delegateDeleter = [delegate]() { TfLiteCoreMlDelegateDelete(delegate); };
-                break;
-#else
-                TfLiteInterpreterOptionsDelete(options);
-                TfLiteModelDelete(model);
-                free(buffer.data);
-                dispatcher->runAsync([promise]() {
-                  promise->reject("CoreML Delegate is not enabled! "
-                                  "Set $EnableCoreMLDelegate to true in Podfile and rebuild.");
-                });
-                return;
-#endif
-              }
-              case HybridTfliteModel::Delegate::Metal: {
-#if FAST_TFLITE_ENABLE_METAL
-                auto metalDelegate = TFLGpuDelegateCreate(nullptr);
-                TfLiteInterpreterOptionsAddDelegate(options, metalDelegate);
-                delegateDeleter = [metalDelegate]() { TFLGpuDelegateDelete(metalDelegate); };
-                break;
-#else
-                TfLiteInterpreterOptionsDelete(options);
-                TfLiteModelDelete(model);
-                free(buffer.data);
-                dispatcher->runAsync([promise]() {
-                  promise->reject("Metal Delegate is not enabled! "
-                                  "Set $EnableMetalDelegate to true in Podfile and rebuild.");
-                });
-                return;
-#endif
-              }
-#ifdef ANDROID
-              case HybridTfliteModel::Delegate::NnApi: {
-                TfLiteNnapiDelegateOptions delegateOptions = TfLiteNnapiDelegateOptionsDefault();
-                auto delegate = TfLiteNnapiDelegateCreate(&delegateOptions);
-                TfLiteInterpreterOptionsAddDelegate(options, delegate);
-                delegateDeleter = [delegate]() { TfLiteNnapiDelegateDelete(delegate); };
-                break;
-              }
-              case HybridTfliteModel::Delegate::AndroidGPU: {
-                TfLiteGpuDelegateOptionsV2 delegateOptions = TfLiteGpuDelegateOptionsV2Default();
-                auto delegate = TfLiteGpuDelegateV2Create(&delegateOptions);
-                TfLiteInterpreterOptionsAddDelegate(options, delegate);
-                delegateDeleter = [delegate]() { TfLiteGpuDelegateV2Delete(delegate); };
-                break;
-              }
-#else
-              case HybridTfliteModel::Delegate::NnApi: {
-                TfLiteInterpreterOptionsDelete(options);
-                TfLiteModelDelete(model);
-                free(buffer.data);
-                dispatcher->runAsync([promise]() {
-                  promise->reject("NNAPI Delegate is only supported on Android!");
-                });
-                return;
-              }
-              case HybridTfliteModel::Delegate::AndroidGPU: {
-                TfLiteInterpreterOptionsDelete(options);
-                TfLiteModelDelete(model);
-                free(buffer.data);
-                dispatcher->runAsync([promise]() {
-                  promise->reject("Android GPU Delegate is only supported on Android!");
-                });
-                return;
-              }
-#endif
-              default:
-                break; // CPU (default) — no delegate needed
-            }
-
-            // ── Create interpreter ────────────────────────────────────────
-            auto interpreter = TfLiteInterpreterCreate(model, options);
-            TfLiteInterpreterOptionsDelete(options); // ← always release options
-            if (interpreter == nullptr) {
-              // Clean up delegate if it was created
-              if (delegateDeleter) delegateDeleter();
-              TfLiteModelDelete(model);
-              free(buffer.data);
-              auto msg = std::string("Failed to create TFLite interpreter from model \"") + modelPath + "\"!";
-              dispatcher->runAsync([promise, msg = std::move(msg)]() {
-                promise->reject(msg);
-              });
-              return;
-            }
-
-            // ── Build HybridTfliteModel ───────────────────────────────────
-            auto hybridModel = std::make_shared<HybridTfliteModel>(
-                model, interpreter, buffer, delegateType, std::move(delegateDeleter));
-
-            // ── Store in cache (weak_ptr — model can still be GC'd) ───────
-            {
-              std::lock_guard<std::mutex> lock(_cacheMutex);
-              _modelCache[cacheKey] = hybridModel;
-            }
-
-            auto end = std::chrono::steady_clock::now();
-            auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(end - start).count();
-            LOGI("Model loaded in %lldms: %s [%s]", ms, modelPath.c_str(), delegateStr.c_str());
-
-            // ── Resolve promise on JS thread ──────────────────────────────
-            dispatcher->runAsync([promise, hybridModel]() {
-              auto hostObject = std::make_shared<TfliteModelHostObject>(hybridModel);
-              auto result = jsi::Object::createFromHostObject(promise->runtime, hostObject);
-              promise->resolve(jsi::Value(std::move(result)));
-            });
-
-          } catch (const std::exception& error) {
-            std::string message = error.what();
-            LOGE("Model loading failed (std::exception): %s", message.c_str());
-            dispatcher->runAsync([promise, message = std::move(message)]() {
-              promise->reject(message);
-            });
-          } catch (...) {
-            LOGE("Model loading failed with unknown exception");
-            dispatcher->runAsync([promise]() {
-              promise->reject("Unknown error occurred while loading TFLite model");
-            });
+  ThreadPool::shared().run([this, fetch, modelPath, delegateType, cacheKey, progress, pending]() {
+    try {
+      ProgressCallback report;
+      if (progress) {
+        // At most one update per percentage point. Only the factory reports completion.
+        report = [progress, last = -2](double value) mutable {
+          const int percent = value < 0 ? -1 : static_cast<int>(value * 100);
+          if (percent > last && percent < 100) {
+            last = percent;
+            progress(value);
           }
-        }).detach();
+        };
+      }
+      auto buffer = fetch(modelPath, std::move(report));
+      HybridTfliteModel::Resources resources;
+      resources.bytes.reset(buffer.data);
+      if (progress) progress(1.0);
+      if (!buffer.data || buffer.size < 8) throw std::runtime_error("TFLite: Invalid model data.");
+      auto model = nitrotflite::onDelegateThread(delegateType, [&] {
+        return createModel(std::move(resources), buffer.size, delegateType);
       });
-
-  return promise;
+      {
+        std::lock_guard lock(_cacheMutex);
+        _modelCache[cacheKey] = model;
+      }
+      pending->resolve(std::make_shared<TfliteModelHostObject>(std::move(model)));
+    } catch (...) {
+      pending->reject(std::current_exception());
+    }
+  });
+  return result;
 }
 
 // ────────────────────────────────────────────────────────────────
